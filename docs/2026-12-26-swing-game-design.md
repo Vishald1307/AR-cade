@@ -1,4 +1,4 @@
-# Swing game: design
+# AR-cade: design
 
 Date: 26 December 2026. Status: design approved by VD.
 
