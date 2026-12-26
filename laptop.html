@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swing game</title>
+<style>
+  body { margin: 0; background: #10231c; color: #f3f7f2; font: 20px/1.5 system-ui, sans-serif; text-align: center; overflow: hidden; }
+  h1 { margin: 0; font-size: 40px; line-height: 1.2; }
+  p { margin: 0; }
+  [hidden] { display: none !important; }
+  #join { height: 100vh; overflow: auto; display: grid; place-content: center; justify-items: center; gap: 20px; padding: 24px; box-sizing: border-box; }
+  #join p { max-width: 34em; }
+  #join img { width: min(340px, 45vh); border-radius: 12px; background: #fff; aspect-ratio: 1; }
+  #status { font-size: 26px; font-weight: 600; padding: 12px 24px; border-radius: 12px; background: #1d3a2f; }
+  #status.bad { background: #ffd0c7; color: #4a1208; }
+  small { color: #b9cbc0; overflow-wrap: anywhere; }
+  /* The player stands about 2 m away, so everything on this screen is large. */
+  #live { position: relative; height: 100vh; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .corner { position: absolute; top: 3vh; font-size: 8vh; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
+  #score { left: 4vh; color: #b8f04a; }
+  #time { right: 4vh; }
+  #message { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 2vh; padding: 4vh; box-sizing: border-box; background: rgb(16 35 28 / 72%); }
+  #big { font-size: 9vh; font-weight: 700; line-height: 1.1; text-wrap: balance; }
+  #more { font-size: 4.2vh; line-height: 1.35; max-width: 24em; white-space: pre-line; }
+  #mine { max-height: 26vh; max-width: 30vw; }
+  progress { width: 40vh; height: 2.4vh; accent-color: #b8f04a; }
+</style>
+</head>
+<body>
+<main id="join">
+  <h1>Connect your phone</h1>
+  <p>Put phone and laptop on the same Wi-Fi. Scan this code with the phone camera and open it in Chrome.</p>
+  <img id="qr" alt="QR code with the phone page link">
+  <div id="status" role="status">Starting</div>
+  <p>Chrome may show a "not private" warning. Tap Advanced, then Proceed. The page comes from this laptop.</p>
+  <small id="url"></small>
+</main>
+<main id="live" hidden>
+  <canvas id="stage" role="img" aria-label="Game: fruit flies up, your object slices it"></canvas>
+  <div id="score" class="corner"></div>
+  <div id="time" class="corner"></div>
+  <div id="message">
+    <img id="mine" alt="Your scanned object" hidden>
+    <div id="big" role="status"></div>
+    <progress id="hold" max="1" value="0" aria-label="Hold still" hidden></progress>
+    <div id="more"></div>
+  </div>
+</main>
+<script type="module">
+  import { TUNE, blade, cuts, holdUp, isSwing, partWay, place, roughAim } from './swing.js';
+
+  const ROUND_MS = 60000, COUNT_MS = 3000, GRAVITY = 4.5, FRUIT = 0.45;
+  const SCREEN = 0.19;  // One shoulder width, as a share of the screen height.
+  const MIDDLE = 0.52;  // Where the shoulders sit, as a share of the screen height.
+  const FLOOR = (1 - MIDDLE) / SCREEN;
+  const KINDS = [['🍉', '#ff5964'], ['🍊', '#ffa53b'], ['🍎', '#ff5247'], ['🍋', '#ffe14d'], ['🥝', '#a6d64b'], ['🍑', '#ffb38a']];
+
+  const $ = id => document.getElementById(id);
+  const text = (id, value) => { if ($(id).textContent !== value) $(id).textContent = value; };
+  const middle = list => [...list].sort((a, b) => a - b)[list.length >> 1];
+
+  // phase: join, hold (raise the object), count, play, over
+  const game = {
+    phase: 'join', connected: false, camera: null, object: null, updates: [], blades: [], bodyAt: 0,
+    aim: null, fruits: [], pieces: [], score: 0, launched: 0, left: 0, count: 0, nextFruit: 0, pauses: 0, paused: null, overAt: 0,
+  };
+  window.game = game;
+  const picture = new Image();
+  let socket, clockGap = Infinity; // Laptop clock minus phone clock, taken from the fastest message.
+
+  function connect() {
+    socket = new WebSocket(`ws://${location.host}`);
+    socket.onmessage = event => { const message = JSON.parse(event.data); hear[message.type]?.(message); };
+    socket.onclose = () => { game.phase = 'join'; join('Server stopped. Start it again.', true); setTimeout(connect, 1000); };
+  }
+
+  const join = (words, bad = false) => { text('status', words); $('status').className = bad ? 'bad' : ''; };
+
+  const hear = {
+    join({ url, qr }) { $('qr').src = qr; text('url', url); join('Waiting for phone'); },
+    phone({ camera, tracker, error }) {
+      game.connected = true;
+      if (error) { game.phase = 'join'; join(`Phone connected, but there is a problem: ${error}`, true); }
+      else if (tracker === 'loading') join('Phone connected. Loading on the phone.');
+      else if (!camera) join('Phone connected. Tap "Start camera" on the phone.');
+      else join('Now scan your object: point the phone at it and tap it. Use a light, closed, non-glass object.');
+    },
+    object(object) {
+      game.connected = true;
+      const same = object.picture === game.object?.picture;
+      game.object = object;
+      picture.src = $('mine').src = object.picture;
+      if (!same || game.phase === 'join') toHold(); // The same object again means only the connection came back.
+    },
+    points(p) {
+      socket.send(JSON.stringify({ type: 'seen', t: p.t }));
+      // Wi-Fi delivers messages in bunches, so time each picture by the phone's clock. Otherwise a bunch looks like a fast swing.
+      const taken = p.t - p.work;
+      clockGap = Math.min(clockGap, performance.now() - taken);
+      p.at = taken + clockGap;
+      game.updates.push(p);
+      if (game.updates.length > 2000) game.updates.splice(0, 500);
+      if (p.body) game.bodyAt = p.at;
+      if (game.phase === 'hold' || (game.phase === 'over' && p.at - game.overAt > 3000)) raise();
+      const b = game.aim && blade(p, game.aim);
+      if (!b) return;
+      const before = game.blades.at(-1);
+      game.blades.push(b);
+      if (game.blades.length > 60) game.blades.splice(0, 30);
+      if (game.phase === 'play' && !game.paused && isSwing(before, b)) slice(before, b);
+    },
+    gone() {
+      game.connected = false;
+      clockGap = Infinity;
+      if (game.phase !== 'play' && game.phase !== 'count') { game.phase = 'join'; join('Phone disconnected. Open the page on the phone again.', true); }
+    },
+  };
+
+  function toHold() { Object.assign(game, { phase: 'hold', aim: null, blades: [], updates: [], fruits: [], pieces: [] }); }
+
+  function raise() {
+    const { ms, aim } = holdUp(game.updates.slice(-60));
+    $('hold').value = ms / TUNE.holdMs;
+    if (!aim) return;
+    Object.assign(game, { phase: 'count', aim, blades: [], fruits: [], pieces: [], score: 0, launched: 0, pauses: 0, paused: null,
+      left: ROUND_MS, count: COUNT_MS, nextFruit: 0, startedAt: performance.now() });
+  }
+
+  // Why the game must wait, or null.
+  function trouble(now) {
+    if (!game.connected) return ['Phone disconnected', 'Open its page again. Lost the page? Reload this one to see the code.'];
+    if (now - (game.updates.at(-1)?.at ?? 0) > 1000) return ['Waiting for the phone', 'Keep its page open.'];
+    if (now - game.bodyAt > 800) return ['Step back into view', 'The phone must see your head, hands and hips.'];
+    const looks = game.aim.hit ? game.updates.slice(-80).map(p => p.match?.[game.aim.wrist]).filter(Boolean).slice(-4) : [];
+    if (looks.length === 4 && looks.every(m => m.hit < 0.25 * game.aim.hit)) return ['Pick up your object', 'I cannot see it in your hand.'];
+    return null;
+  }
+
+  function launch() {
+    const [face, juice] = KINDS[Math.floor(Math.random() * KINDS.length)];
+    const wide = Math.min(2, innerWidth / 2 / (innerHeight * SCREEN) - 0.6);
+    const x = (Math.random() * 2 - 1) * wide, top = -1.6 + Math.random() * 1.5, y = FLOOR + FRUIT;
+    const vy = -Math.sqrt(2 * GRAVITY * (y - top)), flight = -2 * vy / GRAVITY;
+    game.fruits.push({ x, y, r: FRUIT, vy, vx: ((Math.random() * 2 - 1) * wide * 0.6 - x * 0.5) / flight, face, juice, turn: Math.random() * 6, spin: Math.random() * 3 - 1.5 });
+    game.launched++;
+  }
+
+  function slice(from, to) {
+    game.fruits = game.fruits.filter(f => {
+      if (!cuts(from, to, f)) return true;
+      const cut = Math.atan2(to.tip.y - from.tip.y, to.tip.x - from.tip.x);
+      for (const side of [1, -1]) {
+        game.pieces.push({ ...f, cut, side, vx: f.vx - Math.sin(cut) * side * 1.8, vy: Math.min(f.vy, 0) * 0.4 + Math.cos(cut) * side * 1.8 - 1, spin: side * 3, life: 1.2 });
+      }
+      for (let i = 0; i < 10; i++) { const a = Math.random() * 7, v = 1 + Math.random() * 3; game.pieces.push({ x: f.x, y: f.y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 1, dot: 0.04 + Math.random() * 0.07, juice: f.juice, life: 0.5 + Math.random() * 0.4 }); }
+      game.score++;
+      return false;
+    });
+  }
+
+  function finish(now) {
+    const played = game.updates.filter(p => p.at > game.startedAt), secs = (now - game.startedAt) / 1000;
+    const best = Math.max(game.score, Number(localStorage.best) || 0);
+    localStorage.best = best;
+    const rate = Math.round(played.length / secs), delay = Math.round(middle(played.map(p => p.delay ?? 0)) ?? 0);
+    Object.assign(game, { phase: 'over', overAt: now, best, rate, delay, fruits: [], blades: [] });
+    $('hold').value = 0;
+    if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'result', score: game.score, launched: game.launched, rate, delay, pauses: game.pauses, aim: game.aim }));
+  }
+
+  function move(list, dt) {
+    for (const f of list) { f.vy += GRAVITY * dt; f.x += f.vx * dt; f.y += f.vy * dt; if (f.spin) f.turn += f.spin * dt; if (f.life) f.life -= dt; }
+  }
+
+  function step(now, ms) {
+    if (game.phase === 'count' || game.phase === 'play') {
+      const why = trouble(now);
+      if (why && !game.paused) game.pauses++;
+      game.paused = why;
+      if (why) return;
+    }
+    if (game.phase === 'count' && (game.count -= ms) <= 0) game.phase = 'play';
+    if (game.phase === 'play') {
+      game.left -= ms;
+      game.nextFruit -= ms;
+      // The last fruits still get time to fly.
+      if (game.nextFruit <= 0 && game.left > 2500) { launch(); game.nextFruit = 650 + 450 * game.left / ROUND_MS; }
+      move(game.fruits, ms / 1000);
+      game.fruits = game.fruits.filter(f => f.y < FLOOR + 2 * FRUIT);
+      if (game.left <= 0) finish(now);
+    }
+    move(game.pieces, ms / 1000);
+    game.pieces = game.pieces.filter(p => p.life > 0);
+  }
+
+  const canvas = $('stage'), pen = canvas.getContext('2d');
+  const BONES = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24]];
+
+  function draw(now) {
+    const w = canvas.width = canvas.clientWidth * devicePixelRatio, h = canvas.height = canvas.clientHeight * devicePixelRatio;
+    const s = h * SCREEN;
+    pen.setTransform(s, 0, 0, s, w / 2, h * MIDDLE); // From here on, 1 is one shoulder width.
+    pen.lineCap = pen.lineJoin = 'round';
+
+    const last = game.updates.at(-1);
+    if (last?.body && now - last.at < 1000) {
+      const aim = game.aim ?? roughAim(last), at = i => place(last, i, aim);
+      pen.strokeStyle = '#4d7a66'; pen.lineWidth = 0.12;
+      pen.beginPath();
+      for (const [a, b] of BONES) if (last.body[a][2] > 0.3 && last.body[b][2] > 0.3) { const p = at(a), q = at(b); pen.moveTo(p.x, p.y); pen.lineTo(q.x, q.y); }
+      pen.stroke();
+      const head = at(0);
+      pen.beginPath(); pen.arc(head.x, head.y, 0.3, 0, 7); pen.stroke();
+    }
+
+    for (const f of game.fruits) fruit(f);
+    for (const p of game.pieces) {
+      pen.globalAlpha = Math.min(1, p.life * 2);
+      if (p.dot) { pen.fillStyle = p.juice; pen.beginPath(); pen.arc(p.x, p.y, p.dot, 0, 7); pen.fill(); }
+      else {
+        pen.save();
+        pen.translate(p.x, p.y); pen.rotate(p.cut); // Cut along the swing.
+        pen.beginPath(); pen.rect(-1, p.side > 0 ? 0 : -1, 2, 1); pen.clip();
+        pen.rotate(-p.cut);
+        fruit({ ...p, x: 0, y: 0 });
+        pen.restore();
+      }
+      pen.globalAlpha = 1;
+    }
+    if (game.aim && game.phase !== 'over') object(now);
+  }
+
+  function fruit({ x, y, r, face, turn }) {
+    pen.save();
+    pen.translate(x, y); pen.rotate(turn); pen.scale(r / 50, r / 50); // Text is drawn large, then made smaller, so it stays sharp.
+    pen.font = '88px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif';
+    pen.textAlign = 'center'; pen.textBaseline = 'middle'; pen.fillStyle = '#fff';
+    pen.fillText(face, 0, 6);
+    pen.restore();
+  }
+
+  function object(now) {
+    const list = game.blades, b = list.at(-1), a = list.at(-2);
+    if (!b || now - b.at > 800) return;
+    pen.strokeStyle = '#ff9d5c';
+    pen.lineCap = 'butt';
+    for (let i = Math.max(1, list.length - 6); i < list.length; i++) {
+      if (!isSwing(list[i - 1], list[i])) continue;
+      pen.globalAlpha = Math.max(0, 0.8 - (now - list[i].at) / 350);
+      pen.lineWidth = 0.18;
+      pen.beginPath();
+      for (let k = 0; k <= 8; k++) { const { tip } = partWay(list[i - 1], list[i], k / 8); pen.lineTo(tip.x, tip.y); }
+      pen.stroke();
+    }
+    pen.globalAlpha = 1;
+    // Updates arrive with a delay, so draw the object a little ahead. Slices use only measured positions.
+    const gap = a ? b.at - a.at : 0;
+    const shown = gap > 0 && gap <= TUNE.maxGapMs ? partWay(a, b, 1 + Math.min(1, (now - b.at) / gap)) : b;
+    const long = shown.length * 1.15, wide = long * Math.min(1.2, game.object.ratio);
+    pen.save();
+    pen.translate(shown.x, shown.y); pen.rotate(shown.angle + Math.PI / 2);
+    if (picture.complete && picture.naturalWidth) pen.drawImage(picture, -wide / 2, -shown.length, wide, long); // 15% stays below the hand.
+    pen.restore();
+  }
+
+  function words() {
+    $('join').hidden = game.phase !== 'join';
+    $('live').hidden = game.phase === 'join';
+    if (game.phase === 'join') return;
+    const playing = game.phase === 'play' || game.phase === 'count';
+    text('score', playing ? `${game.score}` : '');
+    text('time', playing ? `${Math.max(0, Math.ceil(game.left / 1000))}` : '');
+    const seen = performance.now() - game.bodyAt < 800;
+    const [big, more] = game.paused && playing ? game.paused
+      : game.phase === 'hold' ? (seen ? ['Raise your object', 'Point it straight up and hold still.\nKeep 2 m clear around you.'] : ['Step into view', 'Stand the phone up, about 2 m from you.\nIt must see your head, hands and hips.'])
+      : game.phase === 'count' ? [`${Math.ceil(game.count / 1000)}`, 'Swing your object to slice the fruit']
+      : game.phase === 'over' ? [`${game.score} of ${game.launched} sliced`, `Best: ${game.best}\nRaise your object to play again\n\nTracking: ${game.rate} updates per second, ${game.delay} ms delay`]
+      : ['', ''];
+    $('message').hidden = !big;
+    $('mine').hidden = game.phase !== 'hold';
+    $('hold').hidden = game.phase !== 'hold' && game.phase !== 'over';
+    text('big', big); text('more', more);
+  }
+
+  let before = performance.now();
+  function loop() {
+    const now = performance.now();
+    step(now, Math.min(100, now - before)); // A sleeping tab must not skip half the round.
+    before = now;
+    words();
+    if (game.phase !== 'join') draw(now);
+    requestAnimationFrame(loop);
+  }
+
+  connect();
+  loop();
+</script>
+</body>
+</html>
